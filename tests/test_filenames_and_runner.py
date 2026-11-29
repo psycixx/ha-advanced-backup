@@ -140,6 +140,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
     def profile(self, kind="full", location=".local"):
         return {"profile_name": "Full Test", "backup_type": kind,
+                "time": "12:00", "schedule": "daily",
                 "location": location, "addons": ["core_mariadb"],
                 "addon_mode": "exclude", "include_homeassistant": True,
                 "exclude_database": True, "retention": 2}
