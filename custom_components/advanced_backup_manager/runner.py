@@ -41,6 +41,7 @@ class BackupRunner:
         self.lock = asyncio.Lock()
         self._unsub = None
         self.listeners: list[callback] = []
+        self._reload_entry_ids: set[str] = set()
 
     async def async_load(self) -> None:
         self.state = await self.store.async_load() or {"profiles": {}, "intent": None}
@@ -50,6 +51,8 @@ class BackupRunner:
     async def async_add_entry(self, entry: Any) -> None:
         self.entries[entry.entry_id] = entry
         is_new_profile = entry.entry_id not in self.state["profiles"]
+        is_config_reload = entry.entry_id in self._reload_entry_ids
+        self._reload_entry_ids.discard(entry.entry_id)
         profile = self.state["profiles"].setdefault(
             entry.entry_id,
             {"records": [], "last_scheduled_date": None, "last_result": None},
@@ -63,11 +66,10 @@ class BackupRunner:
                 ),
                 "at": dt_util.utcnow().isoformat(),
             }
-        # Plans are calendar anchored.  Both a new profile and a reload after
-        # editing an already elapsed schedule start with today's slot handled:
-        # config changes must not manufacture a catch-up backup.
+        # Plans are calendar anchored. A new profile or an explicit
+        # configuration reload never catches up a newly elapsed slot.
         now = dt_util.now()
-        if (is_new_profile or is_due(self._profile_data(entry), now, profile.get("last_scheduled_date"))) and is_due(
+        if (is_new_profile or is_config_reload) and is_due(
             self._profile_data(entry), now, profile.get("last_scheduled_date")
         ):
             profile["last_scheduled_date"] = now.date().isoformat()
@@ -76,6 +78,10 @@ class BackupRunner:
             self._unsub = async_track_time_change(
                 self.hass, self._async_time_tick, second=0
             )
+
+    def mark_entry_for_reload(self, entry_id: str) -> None:
+        """Distinguish an options reload from a normal integration startup."""
+        self._reload_entry_ids.add(entry_id)
 
     async def async_remove_entry(self, entry_id: str) -> None:
         self.entries.pop(entry_id, None)

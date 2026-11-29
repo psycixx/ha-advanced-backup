@@ -222,6 +222,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
     async def test_reloading_overdue_changed_schedule_marks_today_handled(self):
         self.runner._unsub = None
         self.runner.entries = {}
+        self.runner._reload_entry_ids = {"entry"}
         self.runner.state["profiles"]["entry"] = {
             "records": [], "last_scheduled_date": None
         }
