@@ -219,6 +219,68 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.kwargs["options"].location, {"network_test"})
         self.assertEqual(len(self.runner.state["profiles"]["entry"]["records"]), 1)
 
+    async def test_reloading_overdue_changed_schedule_marks_today_handled(self):
+        self.runner._unsub = None
+        self.runner.entries = {}
+        self.runner.state["profiles"]["entry"] = {
+            "records": [], "last_scheduled_date": None
+        }
+        self.runner.entries["entry"] = types.SimpleNamespace(
+            entry_id="entry", data=self.profile(), options={}, title="Full Test"
+        )
+        await self.runner.async_add_entry(self.runner.entries["entry"])
+        self.assertEqual(
+            self.runner.state["profiles"]["entry"]["last_scheduled_date"], "2026-11-26"
+        )
+
+    async def test_manual_backup_credits_an_already_due_daily_slot(self):
+        self.runner.entries["entry"] = types.SimpleNamespace(
+            data=self.profile(), options={}, title="Full Test"
+        )
+        self.runner.state["profiles"]["entry"] = {"records": [], "last_scheduled_date": None}
+        self.runner._async_apply_retention = AsyncMock()
+        self.runner.client.backups.full_backup.return_value = types.SimpleNamespace(slug="new")
+        self.runner.client.backups.backup_info.return_value = types.SimpleNamespace(
+            slug="new", date=datetime.now(timezone.utc), type="full",
+            location_attributes={".local": object()},
+        )
+        await self.runner.async_run("entry", manual=True)
+        profile = self.runner.state["profiles"]["entry"]
+        self.assertEqual(profile["last_scheduled_date"], "2026-11-26")
+        self.assertEqual(profile["last_result"]["trigger"], "manual")
+
+    async def test_retention_prunes_only_explicitly_missing_backup_after_listing(self):
+        self.runner.state["profiles"]["entry"] = {"records": [
+            {"slug": "old", "created_at": "2026-11-25", "location": "network_test"},
+            {"slug": "new", "created_at": "2026-11-26", "location": "network_test"},
+        ]}
+        self.runner.client.backups.list.return_value = [
+            types.SimpleNamespace(slug="new")
+        ]
+        self.runner.client.backups.backup_info.side_effect = RuntimeError("Backup does not exist")
+        await self.runner._async_apply_retention("entry", 1)
+        self.assertEqual(
+            [record["slug"] for record in self.runner.state["profiles"]["entry"]["records"]],
+            ["new"],
+        )
+        self.runner.client.backups.remove_backup.assert_not_awaited()
+
+    async def test_retention_keeps_record_when_backup_storage_is_unavailable(self):
+        self.runner.state["profiles"]["entry"] = {"records": [
+            {"slug": "old", "created_at": "2026-11-25", "location": "network_test"},
+            {"slug": "new", "created_at": "2026-11-26", "location": "network_test"},
+        ]}
+        self.runner.client.backups.list.return_value = [
+            types.SimpleNamespace(slug="new")
+        ]
+        self.runner.client.backups.backup_info.side_effect = RuntimeError("Network unavailable")
+        await self.runner._async_apply_retention("entry", 1)
+        self.assertEqual(
+            {record["slug"] for record in self.runner.state["profiles"]["entry"]["records"]},
+            {"old", "new"},
+        )
+        self.runner.client.backups.remove_backup.assert_not_awaited()
+
     @unittest.skipUnless(REAL_SDK, "Real SDK serialization is checked by Python 3.13 CI")
     async def test_sdk_serializes_filename_for_both_backup_types(self):
         for kind in ("full", "partial"):

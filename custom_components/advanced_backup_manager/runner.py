@@ -63,10 +63,14 @@ class BackupRunner:
                 ),
                 "at": dt_util.utcnow().isoformat(),
             }
-        # A newly created plan must never "catch up" a time that already
-        # elapsed today. Its first automatic run is the next upcoming slot.
-        if is_new_profile and is_due(self._profile_data(entry), dt_util.now(), None):
-            profile["last_scheduled_date"] = dt_util.now().date().isoformat()
+        # Plans are calendar anchored.  Both a new profile and a reload after
+        # editing an already elapsed schedule start with today's slot handled:
+        # config changes must not manufacture a catch-up backup.
+        now = dt_util.now()
+        if (is_new_profile or is_due(self._profile_data(entry), now, profile.get("last_scheduled_date"))) and is_due(
+            self._profile_data(entry), now, profile.get("last_scheduled_date")
+        ):
+            profile["last_scheduled_date"] = now.date().isoformat()
         await self._save()
         if self._unsub is None:
             self._unsub = async_track_time_change(
@@ -155,6 +159,7 @@ class BackupRunner:
         self, entry_id: str, *, manual: bool, scheduled_date: str | None = None
     ) -> str:
         """Make and verify a backup. An API error leaves the intent as uncertain."""
+        trigger = "manual" if manual else "scheduled"
         if self.lock.locked():
             raise HomeAssistantError(
                 "Another Advanced Backup Manager backup is running; no queue is used"
@@ -181,10 +186,12 @@ class BackupRunner:
                     "running an Advanced Backup Manager plan"
                 )
             backup_options = await self._async_build_options(profile_data)
+            _LOGGER.info("Starting %s backup for profile %s", trigger, entry.title)
             self.state["intent"] = {
                 "entry_id": entry_id,
                 "started_at": dt_util.utcnow().isoformat(),
                 "scheduled_date": scheduled_date,
+                "trigger": trigger,
                 "name": backup_options.name,
                 "filename": str(backup_options.filename),
                 "location": profile_data[CONF_LOCATION],
@@ -241,10 +248,17 @@ class BackupRunner:
                 profile["last_result"] = {
                     "status": "success",
                     "backup_id": details.slug,
+                    "trigger": trigger,
                     "at": dt_util.utcnow().isoformat(),
                 }
                 if scheduled_date:
                     profile["last_scheduled_date"] = scheduled_date
+                elif manual and is_due(
+                    profile_data, dt_util.now(), profile.get("last_scheduled_date")
+                ):
+                    # A successful manual run satisfies today's already-due
+                    # calendar slot for this exact profile.
+                    profile["last_scheduled_date"] = dt_util.now().date().isoformat()
                 self.state["intent"] = None
                 await self._save()
             except Exception as err:
@@ -277,6 +291,9 @@ class BackupRunner:
 
             # Everything below is post-processing. It must never turn a verified
             # Supervisor backup into an uncertain run.
+            _LOGGER.info(
+                "Completed %s backup %s for profile %s", trigger, details.slug, entry.title
+            )
             await self._async_apply_retention(entry_id, profile_data[CONF_RETENTION])
             self.hass.bus.async_fire(
                 EVENT_BACKUP_COMPLETED,
@@ -357,12 +374,45 @@ class BackupRunner:
         """Options override entry data after native options-flow edits."""
         return dict(entry.data) | dict(entry.options)
 
+    @staticmethod
+    def _is_confirmed_missing_backup(error: Exception) -> bool:
+        """Only accept Supervisor's explicit missing-backup response as deletion."""
+        return "backup does not exist" in str(error).casefold()
+
     async def _async_apply_retention(self, entry_id: str, retention: int) -> None:
         records = self.profile_state(entry_id)["records"]
+        try:
+            available = await self.client.backups.list()
+        except Exception as err:
+            _LOGGER.warning("Retention skipped: could not list backups: %s", err)
+            return
+        available_slugs = {backup.slug for backup in available}
         records.sort(key=lambda item: item["created_at"], reverse=True)
-        for record in records[max(1, retention):]:
+        changed = False
+        for record in tuple(records[max(1, retention):]):
             try:
                 await self.client.backups.backup_info(record["slug"])
+            except Exception as err:
+                # Do not infer deletion from a failed detail request.  Prune only
+                # when both a complete listing omits the slug and Supervisor
+                # explicitly says that the backup does not exist.  NAS/network
+                # failures therefore retain their record for a later retry.
+                if (
+                    record["slug"] not in available_slugs
+                    and self._is_confirmed_missing_backup(err)
+                ):
+                    records.remove(record)
+                    changed = True
+                    _LOGGER.info(
+                        "Retention removed stale record for missing backup %s",
+                        record["slug"],
+                    )
+                    continue
+                _LOGGER.warning(
+                    "Retention left backup %s untouched: %s", record["slug"], err
+                )
+                continue
+            try:
                 await self.client.backups.remove_backup(
                     record["slug"],
                     options=RemoveBackupOptions(
@@ -375,6 +425,8 @@ class BackupRunner:
                 )
                 continue
             records.remove(record)
+            changed = True
+        if changed:
             await self._save()
 
     async def _async_reconcile(self) -> bool:
@@ -406,6 +458,7 @@ class BackupRunner:
         profile["last_result"] = {
             "status": "success",
             "backup_id": details.slug,
+            "trigger": intent.get("trigger", "reconciled"),
             "at": dt_util.utcnow().isoformat(),
         }
         self.state["intent"] = None
