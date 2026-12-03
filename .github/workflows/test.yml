@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        aiohasupervisor: ['0.6.0', '0.8.1']
+        aiohasupervisor: ['0.6.0', '0.8.1', '0.11.0']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
